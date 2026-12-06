@@ -51,6 +51,9 @@ class AppNotificationListener : NotificationListenerService() {
      */
     private val settings: AppSettings by lazy { AppSettings(this) }
 
+    /** Suppresses the same message reposted within seconds; see [NotificationFilter.Deduper]. */
+    private val deduper = NotificationFilter.Deduper()
+
     /**
      * The system binds this listener for the life of the install, independent
      * of the connection service and of whether the app was ever opened - which
@@ -222,6 +225,13 @@ class AppNotificationListener : NotificationListenerService() {
             return
         }
 
+        // Messaging apps repost the same notification within seconds (summary
+        // refresh, inline-reply update); without this each repost re-flashed the dash.
+        if (deduper.isDuplicate("$packageName|$title|$text", System.currentTimeMillis())) {
+            audit(NotificationAudit.Verdict.SKIPPED, "Duplicate within 5 s")
+            return
+        }
+
         // Resolved here, not above: this is two binder calls and the nav path
         // (which fires every second or two for a whole ride) never used it.
         val appLabel = try {
@@ -245,8 +255,15 @@ class AppNotificationListener : NotificationListenerService() {
         // Quick-mute: still record the notification in the in-app feed, but skip
         // pushing non-navigation notifications to the dash while mirroring is off.
         if (settings.mirrorEnabled) {
-            BccuConnectionService.sendNotificationIfRunning(combined, dashIcon)
-            audit(NotificationAudit.Verdict.MIRRORED, "Sent to dash banner")
+            // The dash is readable by anyone beside the bike, so OTP and
+            // verification-code messages go up as "Code received"; the in-app
+            // feed above keeps the real text.
+            val dashText = NotificationFilter.forDash(title, text)
+            BccuConnectionService.sendNotificationIfRunning(dashText.text, dashIcon)
+            audit(
+                NotificationAudit.Verdict.MIRRORED,
+                if (dashText.redacted) "Sent to dash banner (code redacted)" else "Sent to dash banner",
+            )
         } else {
             audit(NotificationAudit.Verdict.CAPTURED, "Mirroring off - kept in-app only")
         }
